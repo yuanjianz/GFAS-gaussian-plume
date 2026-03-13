@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Log files
+*.log
+
+# Output / results directories
+GFAS-zlib/
+GFAS-zstd/
+GFAS-zstd-methonal/
+GFAS-needleleaf-2x-zlib/
+
+# Input data (large binary files)
+MODISLandType/
+download/*.nc
+
+# Large regridding weight files
+configs/conservative_361x576_1800x3600.nc
+
+# Regridding scripts and data
+regridding/
+
+# Launch scripts
+launch_numba_scipy.sh
+
+# Download scripts and data
+download/
