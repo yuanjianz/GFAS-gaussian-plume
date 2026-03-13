@@ -27,10 +27,10 @@ def get_daily_ple(ds, Ap, Bp):
 
 
 def calc_tv(t, sphu):
-    AIRMW = 28.9644
-    H2OMW = 18.016
-    AVGW = AIRMW * sphu / (H2OMW * (1.0 - sphu))
-    xh2o = AVGW / (1.0 + AVGW)
+    AIRMW = 28.9644  # Molecular weight of dry air [g/mol]
+    H2OMW = 18.016   # Molecular weight of water vapor [g/mol]
+    AVGW = AIRMW * sphu / (H2OMW * (1.0 - sphu))  # Water vapor mixing ratio [kg/kg dry air]
+    xh2o = AVGW / (1.0 + AVGW)                    # Mole fraction of water vapor
     return t / (1.0 - xh2o * (1.0 - H2OMW / AIRMW))
 
 
@@ -41,27 +41,69 @@ def get_daily_tv(ds):
 
 
 def get_bxheight(tv, ple):
-    Rdg0 = 287.0 / 9.80665
+    """Compute layer thickness (box height) in meters using the hypsometric equation.
+
+    Args:
+        tv  (xr.DataArray): Virtual temperature [K], daily mean.
+        ple (xr.DataArray): Pressure at layer edges (interfaces) [Pa], on 73-level hybrid sigma grid.
+
+    Returns:
+        xr.DataArray: Thickness of each of the 72 model layers [m].
+    """
+    Rdg0 = 287.0 / 9.80665  # R_dry / g0 [m/K]; R_dry = 287 J/kg/K, g0 = 9.80665 m/s²
     pedge_top = ple.sel(lev=slice(2, 73))
     pedge_top['lev'] = np.arange(1, 73)
     return Rdg0 * tv * np.log(ple.sel(lev=slice(1, 72)) / pedge_top)
 
 
-def get_guassian_parameters(gfas, needle_leaf):
-    mami = xr.where(needle_leaf.values == 0, gfas.mami, 2 * gfas.mami) # double mami for evergreen needle leaf
-    three_sigma = np.minimum(gfas.apt - gfas.mami, mami) # preserve original three_sigma
-    three_sigma = three_sigma.where(three_sigma > 0, np.float32(0.0)) # in case of apt < mami or nan
+def get_gaussian_parameters(gfas, needle_leaf):
+    """Derive Gaussian injection parameters from GFAS data.
+
+    For grid cells where the evergreen needleleaf fraction exceeds 10% (needle_leaf == 1),
+    mami is doubled to represent deeper smoke injection in dense-canopy fires.
+
+    three_sigma is defined as min(apt - mami, mami) and represents the 3-sigma half-width
+    of the Gaussian distribution [m]. Values <= 0 (e.g., when apt < mami due to missing
+    data) are clamped to 0, which causes calc_smoke_fraction to place all emission at mami.
+
+    Args:
+        gfas        (xr.Dataset):   GFAS daily dataset; must contain 'mami' [m] and 'apt' [m].
+        needle_leaf (xr.DataArray): Binary mask (1 = evergreen needleleaf >= 10%) on 0.1x0.1 grid.
+
+    Returns:
+        mami        (xr.DataArray): Effective mean altitude of maximum injection [m].
+        three_sigma (xr.DataArray): 3-sigma half-width of the Gaussian plume [m].
+    """
+    mami = xr.where(needle_leaf.values == 0, gfas.mami, 2 * gfas.mami)  # double mami for evergreen needle leaf
+    three_sigma = np.minimum(gfas.apt - gfas.mami, mami)  # preserve original three_sigma
+    three_sigma = three_sigma.where(three_sigma > 0, np.float32(0.0))  # in case of apt < mami or nan
     return mami, three_sigma
 
 
 @guvectorize([(float32[:], float32, float32, float32[:])], '(n),(),()->(n)')
 def calc_smoke_fraction(BxTopHeight, mami, three_sigma, fraction):
+    # Distribute fire emissions vertically across model levels using a Gaussian CDF.
+    #
+    # The smoke plume is modeled as a normal distribution N(mami, sigma) where
+    # sigma = three_sigma / 3. The fraction assigned to level i is the integral of that
+    # Gaussian between the level's bottom and top altitudes, computed via the error function.
+    #
+    # Special cases:
+    #   - mami is NaN      -> all emission placed at the surface (level 0).
+    #   - three_sigma == 0 -> all emission placed in the first level whose top exceeds mami.
+    #   - last level       -> absorbs any remaining fraction to ensure the total sums to 1.
+    #
+    # Args:
+    #   BxTopHeight (float32[n]): Cumulative altitude of model level tops above ground [m].
+    #   mami        (float32):    Mean altitude of maximum injection [m].
+    #   three_sigma (float32):    3-sigma half-width of the plume [m]; sigma = three_sigma / 3.
+    #   fraction    (float32[n]): Output — fraction of total emission per level (sums to 1).
     fraction[:] = np.float32(0.0)
     if np.isnan(mami):
         fraction[0] = np.float32(1.0)  # assume all at surface
         return
     apb, actual_apt = (mami - three_sigma), (mami + three_sigma)
-    fraction_under = np.float32(0.0)
+    fraction_under = np.float32(0.0)  # cumulative fraction already assigned to lower levels
     for i in range(BxTopHeight.shape[0]):
         bxheight_top = BxTopHeight[i]
         if bxheight_top < apb:
@@ -125,7 +167,7 @@ def format_smoke_for_output(smoke, emis, gfas, vert_frac):
     smoke['vert_frac'] = vert_frac
     smoke = format_for_COARDS(smoke)
     smoke.attrs['title'] = (
-        'CAMS GFAS Inventory with guassian vertical distribution 1-36 model levels - {}'.format(
+        'CAMS GFAS Inventory with gaussian vertical distribution 1-36 model levels - {}'.format(
             np.datetime_as_string(smoke.time[0], unit='D')
         )
     )
@@ -145,21 +187,16 @@ def write_compress(smoke, path, compmethod, complevel):
             return ds[dim_name].size
 
     encoding = {
-        varname: {  # **hdf5plugin.Blosc(cname='blosclz', shuffle=1),
-            # **hdf5plugin.Zstd(),
+        varname: {
             'compression': compmethod,
             'complevel': complevel,
-            #'compression': 'zlib', 'complevel': 1, # zlib compression takes two times longer
-            #'compression': 'blosc', # blosc seems to not directly working with netcdf-c
             'chunksizes': tuple(
-                [chunk_pattern(smoke, dim) for dim in smoke[varname].dims]
+                chunk_pattern(smoke, dim) for dim in smoke[varname].dims
             ),
         }
         for varname in list(smoke.data_vars)
     }
-    smoke.to_netcdf(
-        path, encoding=encoding, unlimited_dims='time'
-    )  # , engine='h5netcdf')
+    smoke.to_netcdf(path, encoding=encoding, unlimited_dims='time')
 
 
 def format_for_COARDS(ds):
